@@ -1,0 +1,920 @@
+# ============================================================
+# PROJETO: Cadeia de suprimento ligada a drones - Ucrânia
+# FONTE: UN Comtrade via pacote comtradr
+# PERÍODO: 2022 a 2025
+# REPÓRTER: Ucrânia (UKR)
+# FLUXO: Importações
+# CLASSIFICAÇÃO: HS
+# AUTOR: Script revisado para comtradr novo
+# ============================================================
+
+# ------------------------------------------------------------
+# 0) PACOTES
+# ------------------------------------------------------------
+required_packages <- c(
+  "comtradr",
+  "dplyr",
+  "tidyr",
+  "stringr",
+  "purrr",
+  "readr",
+  "ggplot2",
+  "forcats",
+  "scales",
+  "igraph",
+  "ggraph",
+  "tibble",
+  "janitor",
+  "writexl"
+)
+
+to_install <- required_packages[!required_packages %in% installed.packages()[, "Package"]]
+if (length(to_install) > 0) install.packages(to_install)
+
+invisible(lapply(required_packages, library, character.only = TRUE))
+
+# ------------------------------------------------------------
+# 1) CHECAGEM DE VERSÃO DO PACOTE
+# ------------------------------------------------------------
+cat("Versão do comtradr:", as.character(packageVersion("comtradr")), "\n")
+
+# ------------------------------------------------------------
+# 2) CHAVE DA API
+# ------------------------------------------------------------
+# Como você pediu, a chave já está embutida no código.
+# Se futuramente for compartilhar o script publicamente,
+# o ideal é migrar para variável de ambiente.
+comtradr::set_primary_comtrade_key("f59852a6e8b1456dac0257dc0d6f37a6")
+
+# ------------------------------------------------------------
+# 3) DIRETÓRIOS DE SAÍDA
+# ------------------------------------------------------------
+dir.create("01_dados_brutos", showWarnings = FALSE)
+dir.create("02_dados_processados", showWarnings = FALSE)
+dir.create("03_resultados_tabelas", showWarnings = FALSE)
+dir.create("04_resultados_graficos", showWarnings = FALSE)
+dir.create("05_redes", showWarnings = FALSE)
+
+# ------------------------------------------------------------
+# 4) PARÂMETROS GERAIS DO ESTUDO
+# ------------------------------------------------------------
+ANO_INICIO <- 2022
+ANO_FIM    <- 2025
+REPORTER   <- "UKR"
+FLOW       <- "import"
+
+# ------------------------------------------------------------
+# 5) MAPEAMENTO DOS CÓDIGOS PARA MACROBLOCOS
+# ------------------------------------------------------------
+codigo_bloco <- tibble::tribble(
+  ~cmd_code,  ~macrobloco,                                      ~subgrupo,
+  "8806",     "Drone final e partes",                           "Drone final",
+  "8807",     "Drone final e partes",                           "Partes",
+  "850760",   "Energia, propulsão e eletrônica física",         "Baterias de íons de lítio",
+  "850131",   "Energia, propulsão e eletrônica física",         "Motores elétricos DC",
+  "853400",   "Energia, propulsão e eletrônica física",         "Circuitos impressos",
+  "8542",     "Energia, propulsão e eletrônica física",         "Circuitos integrados",
+  "851762",   "Comunicação, navegação e controle",              "Comunicação de dados/rede",
+  "852691",   "Comunicação, navegação e controle",              "Radionavegação",
+  "852580",   "Comunicação, navegação e controle",              "Câmeras e sensores",
+  "852692",   "Comunicação, navegação e controle",              "Radiocontrole"
+)
+
+codigos_hs <- codigo_bloco$cmd_code
+
+# ------------------------------------------------------------
+# 6) FUNÇÃO AUXILIAR DE LOG
+# ------------------------------------------------------------
+mensagem <- function(...) cat(sprintf(...), "\n")
+
+# ------------------------------------------------------------
+# 7) DOWNLOAD DOS DADOS VIA API
+# ------------------------------------------------------------
+# IMPORTANTE:
+# - partner = "all_countries" é o valor correto no novo comtradr
+# - commodity_classification = "HS"
+# - flow_direction = "import"
+# - cache = TRUE ajuda a evitar chamadas repetidas
+#
+# Como o recorte é 2022-2025, um único request tende a funcionar.
+# Ainda assim, deixo uma estratégia de fallback por ano caso
+# a consulta fique muito grande ou dê erro momentâneo.
+
+mensagem("Iniciando download dos dados do Comtrade...")
+
+baixar_comtrade_seguro <- function() {
+  tryCatch(
+    {
+      mensagem("Tentando consulta única para %s-%s...", ANO_INICIO, ANO_FIM)
+      ct_get_data(
+        reporter = REPORTER,
+        partner = "all_countries",
+        flow_direction = FLOW,
+        commodity_code = codigos_hs,
+        commodity_classification = "HS",
+        start_date = ANO_INICIO,
+        end_date = ANO_FIM,
+        frequency = "A",
+        cache = TRUE
+      )
+    },
+    error = function(e) {
+      mensagem("Consulta única falhou. Motivo: %s", e$message)
+      mensagem("Aplicando fallback: consulta ano a ano...")
+      
+      lista_anos <- vector("list", length = length(ANO_INICIO:ANO_FIM))
+      nomes <- as.character(ANO_INICIO:ANO_FIM)
+      
+      for (i in seq_along(ANO_INICIO:ANO_FIM)) {
+        ano <- ANO_INICIO:ANO_FIM[i]
+        mensagem("Baixando ano %s...", ano)
+        
+        lista_anos[[i]] <- ct_get_data(
+          reporter = REPORTER,
+          partner = "all_countries",
+          flow_direction = FLOW,
+          commodity_code = codigos_hs,
+          commodity_classification = "HS",
+          start_date = ano,
+          end_date = ano,
+          frequency = "A",
+          cache = TRUE
+        )
+      }
+      
+      names(lista_anos) <- nomes
+      bind_rows(lista_anos)
+    }
+  )
+}
+
+dados_raw <- baixar_comtrade_seguro()
+
+saveRDS(dados_raw, "01_dados_brutos/comtrade_ukr_drones_2022_2025_raw.rds")
+readr::write_csv(dados_raw, "01_dados_brutos/comtrade_ukr_drones_2022_2025_raw.csv")
+
+mensagem("Download concluído.")
+mensagem("Número de linhas baixadas: %s", format(nrow(dados_raw), big.mark = ","))
+
+# ------------------------------------------------------------
+# 8) INSPEÇÃO DAS COLUNAS DISPONÍVEIS
+# ------------------------------------------------------------
+mensagem("Colunas retornadas:")
+print(names(dados_raw))
+
+# Se quiser ver a estrutura completa:
+# str(dados_raw)
+
+# ------------------------------------------------------------
+# 9) LIMPEZA E PADRONIZAÇÃO
+# ------------------------------------------------------------
+# O comtradr novo costuma retornar colunas tidy.
+# Vamos padronizar e manter apenas o necessário para análise.
+
+dados <- dados_raw %>%
+  janitor::clean_names()
+
+# Visualização opcional das primeiras linhas
+# print(head(dados))
+
+# Algumas instalações/versões podem ter pequenas diferenças de nomes.
+# Esta etapa tenta acomodar essas variações de forma robusta.
+
+# Identificar coluna de valor principal
+col_valor <- c("primary_value", "trade_value_usd", "trade_value")
+col_valor <- col_valor[col_valor %in% names(dados)][1]
+
+if (is.na(col_valor)) {
+  stop("Não encontrei a coluna de valor comercial. Verifique names(dados_raw).")
+}
+
+# Identificar coluna do parceiro ISO
+col_partner_iso <- c("partner_iso", "partner_code_iso_alpha_3", "partner_iso3")
+col_partner_iso <- col_partner_iso[col_partner_iso %in% names(dados)][1]
+
+# Identificar coluna de descrição do parceiro
+col_partner_desc <- c("partner_desc", "partner_description", "partner")
+col_partner_desc <- col_partner_desc[col_partner_desc %in% names(dados)][1]
+
+# Identificar coluna do ano
+col_ano <- c("ref_year", "period", "year")
+col_ano <- col_ano[col_ano %in% names(dados)][1]
+
+# Identificar coluna do código HS
+col_cmd <- c("cmd_code", "commodity_code")
+col_cmd <- col_cmd[col_cmd %in% names(dados)][1]
+
+# Identificar coluna da descrição do código
+col_cmd_desc <- c("cmd_desc", "commodity_desc", "commodity_description")
+col_cmd_desc <- col_cmd_desc[col_cmd_desc %in% names(dados)][1]
+
+if (any(is.na(c(col_partner_iso, col_partner_desc, col_ano, col_cmd, col_cmd_desc)))) {
+  stop("Algumas colunas essenciais não foram localizadas automaticamente. Verifique names(dados_raw).")
+}
+
+dados_limpos <- dados %>%
+  transmute(
+    ref_year     = as.integer(.data[[col_ano]]),
+    partner_iso  = as.character(.data[[col_partner_iso]]),
+    partner_desc = as.character(.data[[col_partner_desc]]),
+    cmd_code     = as.character(.data[[col_cmd]]),
+    cmd_desc     = as.character(.data[[col_cmd_desc]]),
+    primary_value = as.numeric(.data[[col_valor]])
+  ) %>%
+  filter(
+    !is.na(ref_year),
+    ref_year >= ANO_INICIO,
+    ref_year <= ANO_FIM,
+    !is.na(primary_value),
+    primary_value > 0
+  ) %>%
+  left_join(codigo_bloco, by = "cmd_code") %>%
+  filter(!is.na(macrobloco)) %>%
+  # excluir agregados caso apareçam em alguma combinação
+  filter(
+    !partner_iso %in% c("W00", "WLD", "XZZ", "EUU", "ASEAN", "OAS"),
+    !stringr::str_detect(toupper(partner_desc), "WORLD|AREAS, NES|UNSPECIFIED|FREE ZONES")
+  ) %>%
+  mutate(
+    macrobloco = factor(
+      macrobloco,
+      levels = c(
+        "Drone final e partes",
+        "Energia, propulsão e eletrônica física",
+        "Comunicação, navegação e controle"
+      )
+    )
+  )
+
+saveRDS(dados_limpos, "02_dados_processados/comtrade_ukr_drones_2022_2025_limpo.rds")
+readr::write_csv(dados_limpos, "02_dados_processados/comtrade_ukr_drones_2022_2025_limpo.csv")
+
+mensagem("Base limpa salva com sucesso.")
+mensagem("Linhas na base limpa: %s", format(nrow(dados_limpos), big.mark = ","))
+
+
+# ------------------------------------------------------------
+# 9.1) CHECAGEM DOS ANOS DISPONÍVEIS
+# ------------------------------------------------------------
+mensagem("Anos presentes em dados_limpos:")
+print(dados_limpos %>% count(ref_year))
+
+anos_disponiveis <- sort(unique(dados_limpos$ref_year))
+mensagem("Anos efetivamente disponíveis: %s", paste(anos_disponiveis, collapse = ", "))
+
+
+
+# ------------------------------------------------------------
+# 10) ARESTAS DA REDE BIMODAL
+# ------------------------------------------------------------
+# Rede: país fornecedor -> macrobloco
+arestas_bloco <- dados_limpos %>%
+  group_by(ref_year, partner_iso, partner_desc, macrobloco) %>%
+  summarise(
+    valor_usd = sum(primary_value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+readr::write_csv(arestas_bloco, "05_redes/arestas_pais_macrobloco.csv")
+
+# ------------------------------------------------------------
+# 11) COMPOSIÇÃO INTRA-BLOCO (DETALHE DOS CÓDIGOS)
+# ------------------------------------------------------------
+intra_bloco <- dados_limpos %>%
+  group_by(ref_year, macrobloco, cmd_code, cmd_desc) %>%
+  summarise(
+    valor_usd = sum(primary_value, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(ref_year, macrobloco) %>%
+  mutate(
+    total_bloco_ano = sum(valor_usd, na.rm = TRUE),
+    participacao_bloco = valor_usd / total_bloco_ano
+  ) %>%
+  ungroup()
+
+readr::write_csv(intra_bloco, "03_resultados_tabelas/composicao_intra_bloco.csv")
+
+
+# ------------------------------------------------------------
+# 12) VALOR TOTAL POR ANO E POR MACROBLOCO
+# ------------------------------------------------------------
+valor_macrobloco_ano <- dados_limpos %>%
+  group_by(ref_year, macrobloco) %>%
+  summarise(
+    valor_usd = sum(primary_value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+valor_total_ano <- dados_limpos %>%
+  group_by(ref_year) %>%
+  summarise(
+    valor_total_usd = sum(primary_value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+readr::write_csv(valor_macrobloco_ano, "03_resultados_tabelas/valor_macrobloco_ano.csv")
+readr::write_csv(valor_total_ano, "03_resultados_tabelas/valor_total_ano.csv")
+
+# ------------------------------------------------------------
+# 13) NÚMERO DE FORNECEDORES
+# ------------------------------------------------------------
+fornecedores_ano <- dados_limpos %>%
+  group_by(ref_year) %>%
+  summarise(
+    n_fornecedores = n_distinct(partner_iso),
+    .groups = "drop"
+  )
+
+fornecedores_bloco_ano <- dados_limpos %>%
+  group_by(ref_year, macrobloco) %>%
+  summarise(
+    n_fornecedores = n_distinct(partner_iso),
+    .groups = "drop"
+  )
+
+readr::write_csv(fornecedores_ano, "03_resultados_tabelas/fornecedores_ano.csv")
+readr::write_csv(fornecedores_bloco_ano, "03_resultados_tabelas/fornecedores_bloco_ano.csv")
+
+# ------------------------------------------------------------
+# 14) HHI DE FORNECEDORES (TOTAL)
+# ------------------------------------------------------------
+hhi_fornecedores_ano <- dados_limpos %>%
+  group_by(ref_year, partner_iso, partner_desc) %>%
+  summarise(
+    valor_usd = sum(primary_value, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(ref_year) %>%
+  mutate(
+    total_ano = sum(valor_usd, na.rm = TRUE),
+    share = valor_usd / total_ano
+  ) %>%
+  summarise(
+    hhi_fornecedores = sum(share^2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+readr::write_csv(hhi_fornecedores_ano, "03_resultados_tabelas/hhi_fornecedores_ano.csv")
+
+
+
+# ------------------------------------------------------------
+# 15) HHI DE FORNECEDORES POR MACROBLOCO
+# ------------------------------------------------------------
+hhi_fornecedores_bloco_ano <- dados_limpos %>%
+  group_by(ref_year, macrobloco, partner_iso, partner_desc) %>%
+  summarise(
+    valor_usd = sum(primary_value, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(ref_year, macrobloco) %>%
+  mutate(
+    total_bloco_ano = sum(valor_usd, na.rm = TRUE),
+    share = valor_usd / total_bloco_ano
+  ) %>%
+  summarise(
+    hhi_fornecedores_bloco = sum(share^2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+readr::write_csv(hhi_fornecedores_bloco_ano, "03_resultados_tabelas/hhi_fornecedores_bloco_ano.csv")
+
+
+# ------------------------------------------------------------
+# 16) HHI DOS MACROBLOCOS
+# ------------------------------------------------------------
+hhi_macroblocos_ano <- valor_macrobloco_ano %>%
+  group_by(ref_year) %>%
+  mutate(
+    total_ano = sum(valor_usd, na.rm = TRUE),
+    share = valor_usd / total_ano
+  ) %>%
+  summarise(
+    hhi_macroblocos = sum(share^2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+readr::write_csv(hhi_macroblocos_ano, "03_resultados_tabelas/hhi_macroblocos_ano.csv")
+
+# ------------------------------------------------------------
+# 17) REDUNDÂNCIA POR BLOCO
+# ------------------------------------------------------------
+redundancia_bloco_ano <- dados_limpos %>%
+  group_by(ref_year, macrobloco) %>%
+  summarise(
+    redundancia = n_distinct(partner_iso),
+    .groups = "drop"
+  )
+
+redundancia_media_ano <- redundancia_bloco_ano %>%
+  group_by(ref_year) %>%
+  summarise(
+    redundancia_media_blocos = mean(redundancia, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+readr::write_csv(redundancia_bloco_ano, "03_resultados_tabelas/redundancia_bloco_ano.csv")
+readr::write_csv(redundancia_media_ano, "03_resultados_tabelas/redundancia_media_ano.csv")
+
+# ------------------------------------------------------------
+# 18) TOP-5 SHARE DOS FORNECEDORES
+# ------------------------------------------------------------
+top5_share_ano <- dados_limpos %>%
+  group_by(ref_year, partner_iso, partner_desc) %>%
+  summarise(
+    valor_usd = sum(primary_value, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(ref_year) %>%
+  arrange(desc(valor_usd), .by_group = TRUE) %>%
+  mutate(
+    rank = row_number(),
+    total_ano = sum(valor_usd, na.rm = TRUE)
+  ) %>%
+  summarise(
+    top5_share = sum(valor_usd[rank <= 5], na.rm = TRUE) / first(total_ano),
+    .groups = "drop"
+  )
+
+top5_share_bloco_ano <- dados_limpos %>%
+  group_by(ref_year, macrobloco, partner_iso, partner_desc) %>%
+  summarise(
+    valor_usd = sum(primary_value, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(ref_year, macrobloco) %>%
+  arrange(desc(valor_usd), .by_group = TRUE) %>%
+  mutate(
+    rank = row_number(),
+    total_bloco_ano = sum(valor_usd, na.rm = TRUE)
+  ) %>%
+  summarise(
+    top5_share_bloco = sum(valor_usd[rank <= 5], na.rm = TRUE) / first(total_bloco_ano),
+    .groups = "drop"
+  )
+
+readr::write_csv(top5_share_ano, "03_resultados_tabelas/top5_share_ano.csv")
+readr::write_csv(top5_share_bloco_ano, "03_resultados_tabelas/top5_share_bloco_ano.csv")
+
+# ------------------------------------------------------------
+# 19) PARTICIPAÇÃO DOS MACROBLOCOS
+# ------------------------------------------------------------
+participacao_macrobloco_ano <- valor_macrobloco_ano %>%
+  group_by(ref_year) %>%
+  mutate(
+    total_ano = sum(valor_usd, na.rm = TRUE),
+    share = valor_usd / total_ano
+  ) %>%
+  ungroup()
+
+readr::write_csv(participacao_macrobloco_ano, "03_resultados_tabelas/participacao_macrobloco_ano.csv")
+
+# ------------------------------------------------------------
+# 20) TABELA SINTÉTICA CENTRAL
+# ------------------------------------------------------------
+tabela_sintese <- valor_total_ano %>%
+  left_join(fornecedores_ano, by = "ref_year") %>%
+  left_join(hhi_fornecedores_ano, by = "ref_year") %>%
+  left_join(hhi_macroblocos_ano, by = "ref_year") %>%
+  left_join(redundancia_media_ano, by = "ref_year") %>%
+  left_join(top5_share_ano, by = "ref_year") %>%
+  arrange(ref_year)
+
+# Checagem: cada tabela anual precisa ter uma linha por ano
+mensagem("Checando unicidade por ano...")
+
+print(valor_total_ano %>% count(ref_year))
+print(fornecedores_ano %>% count(ref_year))
+print(hhi_fornecedores_ano %>% count(ref_year))
+print(hhi_macroblocos_ano %>% count(ref_year))
+print(redundancia_media_ano %>% count(ref_year))
+print(top5_share_ano %>% count(ref_year))
+
+stopifnot(all((valor_total_ano %>% count(ref_year) %>% pull(n)) == 1))
+stopifnot(all((fornecedores_ano %>% count(ref_year) %>% pull(n)) == 1))
+stopifnot(all((hhi_fornecedores_ano %>% count(ref_year) %>% pull(n)) == 1))
+stopifnot(all((hhi_macroblocos_ano %>% count(ref_year) %>% pull(n)) == 1))
+stopifnot(all((redundancia_media_ano %>% count(ref_year) %>% pull(n)) == 1))
+stopifnot(all((top5_share_ano %>% count(ref_year) %>% pull(n)) == 1))
+
+readr::write_csv(tabela_sintese, "03_resultados_tabelas/tabela_sintese_ano.csv")
+
+# ------------------------------------------------------------
+# 21) EXPORTAÇÃO DE REDES ANUAIS (NÓS E ARESTAS)
+# ------------------------------------------------------------
+anos <- sort(unique(arestas_bloco$ref_year))
+
+for (ano in anos) {
+  arestas_ano <- arestas_bloco %>%
+    filter(ref_year == ano) %>%
+    transmute(
+      source = partner_desc,
+      source_iso = partner_iso,
+      target = as.character(macrobloco),
+      weight = valor_usd
+    )
+  
+  nos_paises <- arestas_ano %>%
+    distinct(name = source, iso = source_iso) %>%
+    mutate(tipo = "pais")
+  
+  nos_blocos <- arestas_ano %>%
+    distinct(name = target) %>%
+    mutate(iso = NA_character_, tipo = "macrobloco")
+  
+  nos_ano <- bind_rows(nos_paises, nos_blocos) %>%
+    distinct()
+  
+  readr::write_csv(arestas_ano, paste0("05_redes/arestas_", ano, ".csv"))
+  readr::write_csv(nos_ano, paste0("05_redes/nos_", ano, ".csv"))
+}
+
+# ------------------------------------------------------------
+# 22) GRÁFICOS PRINCIPAIS
+# ------------------------------------------------------------
+
+# 22.1 Valor importado por macrobloco
+g1 <- ggplot(valor_macrobloco_ano, aes(x = ref_year, y = valor_usd, color = macrobloco)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_y_continuous(
+    labels = scales::label_number(scale_cut = scales::cut_short_scale())
+  ) +
+  labs(
+    title = "Valor importado por macrobloco",
+    x = "Ano",
+    y = "Valor (US$)",
+    color = "Macrobloco"
+  ) +
+  theme_minimal()
+
+ggsave("04_resultados_graficos/01_valor_importado_macrobloco.png", g1, width = 10, height = 6, dpi = 300)
+
+# 22.2 Participação dos macroblocos
+g2 <- ggplot(participacao_macrobloco_ano, aes(x = factor(ref_year), y = share, fill = macrobloco)) +
+  geom_col(position = "fill") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Composição relativa dos macroblocos por ano",
+    x = "Ano",
+    y = "Participação",
+    fill = "Macrobloco"
+  ) +
+  theme_minimal()
+
+ggsave("04_resultados_graficos/02_participacao_macroblocos.png", g2, width = 10, height = 6, dpi = 300)
+
+# 22.3 HHI de fornecedores
+g3 <- ggplot(hhi_fornecedores_ano, aes(x = ref_year, y = hhi_fornecedores)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "HHI de fornecedores por ano",
+    x = "Ano",
+    y = "HHI"
+  ) +
+  theme_minimal()
+
+ggsave("04_resultados_graficos/03_hhi_fornecedores.png", g3, width = 10, height = 6, dpi = 300)
+
+# 22.4 Top-5 share
+g4 <- ggplot(top5_share_ano, aes(x = ref_year, y = top5_share)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Participação dos 5 maiores fornecedores",
+    x = "Ano",
+    y = "Top-5 share"
+  ) +
+  theme_minimal()
+
+ggsave("04_resultados_graficos/04_top5_share.png", g4, width = 10, height = 6, dpi = 300)
+
+# 22.5 Redundância por bloco
+g5 <- ggplot(redundancia_bloco_ano, aes(x = ref_year, y = redundancia, color = macrobloco)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "Redundância por macrobloco",
+    x = "Ano",
+    y = "Número de fornecedores",
+    color = "Macrobloco"
+  ) +
+  theme_minimal()
+
+ggsave("04_resultados_graficos/05_redundancia_bloco.png", g5, width = 10, height = 6, dpi = 300)
+
+# 22.6 Composição intra-bloco
+g6 <- ggplot(intra_bloco, aes(x = factor(ref_year), y = participacao_bloco, fill = cmd_code)) +
+  geom_col(position = "fill") +
+  facet_wrap(~ macrobloco, scales = "free_x") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Composição intra-bloco por código HS",
+    x = "Ano",
+    y = "Participação no macrobloco",
+    fill = "Código HS"
+  ) +
+  theme_minimal()
+
+ggsave("04_resultados_graficos/06_composicao_intra_bloco.png", g6, width = 12, height = 7, dpi = 300)
+
+
+# ------------------------------------------------------------
+# 23) VISUALIZAÇÃO DAS REDES EM R - VERSÃO PREMIUM
+# ------------------------------------------------------------
+
+plotar_rede_bimodal_artigo <- function(
+    ano,
+    dados_arestas,
+    dados_limpos,
+    hhi_fornecedores_ano,
+    top_n_paises = 15,
+    largura = 14,
+    altura = 8,
+    dpi = 300
+) {
+  
+  # -----------------------------
+  # 1) Filtra dados do ano
+  # -----------------------------
+  arestas_ano_full <- dados_arestas %>%
+    dplyr::filter(ref_year == ano) %>%
+    dplyr::transmute(
+      source = partner_desc,
+      target = as.character(macrobloco),
+      weight = valor_usd
+    )
+  
+  if (nrow(arestas_ano_full) == 0) return(NULL)
+  
+  # -----------------------------
+  # 2) Seleciona top países do ano
+  # -----------------------------
+  top_paises <- arestas_ano_full %>%
+    dplyr::group_by(source) %>%
+    dplyr::summarise(valor_total_pais = sum(weight, na.rm = TRUE), .groups = "drop") %>%
+    dplyr::arrange(dplyr::desc(valor_total_pais)) %>%
+    dplyr::slice_head(n = top_n_paises)
+  
+  arestas_ano <- arestas_ano_full %>%
+    dplyr::filter(source %in% top_paises$source)
+  
+  # -----------------------------
+  # 3) Métricas do subtítulo
+  # -----------------------------
+  total_ano <- dados_limpos %>%
+    dplyr::filter(ref_year == ano) %>%
+    dplyr::summarise(v = sum(primary_value, na.rm = TRUE)) %>%
+    dplyr::pull(v)
+  
+  n_fornecedores_ativos <- dados_limpos %>%
+    dplyr::filter(ref_year == ano) %>%
+    dplyr::summarise(n = dplyr::n_distinct(partner_desc)) %>%
+    dplyr::pull(n)
+  
+  hhi_ano <- hhi_fornecedores_ano %>%
+    dplyr::filter(ref_year == ano) %>%
+    dplyr::pull(hhi_fornecedores)
+  
+  total_ano_bi <- total_ano / 1e9
+  
+  # -----------------------------
+  # 4) Grafo
+  # -----------------------------
+  g <- igraph::graph_from_data_frame(arestas_ano, directed = FALSE)
+  
+  igraph::V(g)$tipo <- ifelse(
+    igraph::V(g)$name %in% unique(arestas_ano$target),
+    "macrobloco",
+    "pais"
+  )
+  
+  # valor total por país
+  valores_paises <- top_paises
+  nomes_macro <- unique(arestas_ano$target)
+  
+  igraph::V(g)$valor_no <- NA_real_
+  
+  for (i in seq_len(igraph::vcount(g))) {
+    nome_i <- igraph::V(g)$name[i]
+    
+    if (nome_i %in% valores_paises$source) {
+      igraph::V(g)$valor_no[i] <- valores_paises$valor_total_pais[valores_paises$source == nome_i]
+    } else {
+      igraph::V(g)$valor_no[i] <- arestas_ano %>%
+        dplyr::filter(target == nome_i) %>%
+        dplyr::summarise(v = sum(weight, na.rm = TRUE)) %>%
+        dplyr::pull(v)
+    }
+  }
+  
+  # tamanhos
+  vals_pais <- igraph::V(g)$valor_no[igraph::V(g)$tipo == "pais"]
+  igraph::V(g)$size_plot <- NA_real_
+  igraph::V(g)$size_plot[igraph::V(g)$tipo == "pais"] <- scales::rescale(vals_pais, to = c(6, 22))
+  igraph::V(g)$size_plot[igraph::V(g)$tipo == "macrobloco"] <- c(30, 30, 30)
+  
+  # -----------------------------
+  # 5) Cores
+  # -----------------------------
+  cores_macro <- c(
+    "Drone final e partes" = "#4C78A8",
+    "Energia, propulsão e eletrônica física" = "#F58518",
+    "Comunicação, navegação e controle" = "#54A24B"
+  )
+  
+  # cor da aresta = macrobloco de destino
+  igraph::E(g)$macro <- purrr::map_chr(
+    igraph::as_data_frame(g, what = "edges")$to,
+    ~.x
+  )
+  igraph::E(g)$edge_color <- cores_macro[igraph::E(g)$macro]
+  
+  # largura da aresta
+  igraph::E(g)$edge_width <- scales::rescale(igraph::E(g)$weight, to = c(0.6, 6))
+  
+  # -----------------------------
+  # 6) Layout manual em duas colunas
+  # -----------------------------
+  paises_ordenados <- top_paises %>%
+    dplyr::arrange(dplyr::desc(valor_total_pais)) %>%
+    dplyr::pull(source)
+  
+  macros_ordenados <- c(
+    "Comunicação, navegação e controle",
+    "Energia, propulsão e eletrônica física",
+    "Drone final e partes"
+  )
+  macros_ordenados <- macros_ordenados[macros_ordenados %in% nomes_macro]
+  
+  layout_df <- tibble::tibble(
+    name = c(paises_ordenados, macros_ordenados),
+    x = c(rep(0, length(paises_ordenados)), rep(1, length(macros_ordenados))),
+    y = c(
+      seq(from = length(paises_ordenados), to = 1, length.out = length(paises_ordenados)),
+      c(12, 8, 4)[seq_along(macros_ordenados)]
+    )
+  )
+  
+  vertices_df <- igraph::as_data_frame(g, what = "vertices") %>%
+    dplyr::left_join(layout_df, by = "name")
+  
+  vertices_df <- vertices_df %>%
+    dplyr::mutate(
+      label_plot = dplyr::if_else(
+        tipo == "macrobloco",
+        stringr::str_wrap(name, width = 28),
+        name
+      )
+    )
+  
+  edges_df <- igraph::as_data_frame(g, what = "edges") %>%
+    dplyr::left_join(vertices_df %>% dplyr::select(name, x, y), by = c("from" = "name")) %>%
+    dplyr::rename(x_from = x, y_from = y) %>%
+    dplyr::left_join(vertices_df %>% dplyr::select(name, x, y), by = c("to" = "name")) %>%
+    dplyr::rename(x_to = x, y_to = y)
+  
+  # -----------------------------
+  # 7) Plot
+  # -----------------------------
+  p <- ggplot2::ggplot() +
+    ggplot2::geom_segment(
+      data = edges_df,
+      ggplot2::aes(
+        x = x_from, y = y_from,
+        xend = x_to, yend = y_to,
+        linewidth = edge_width
+      ),
+      color = edges_df$edge_color,
+      alpha = 0.45,
+      show.legend = FALSE
+    ) +
+    ggplot2::geom_point(
+      data = vertices_df %>% dplyr::filter(tipo == "pais"),
+      ggplot2::aes(x = x, y = y, size = size_plot),
+      color = "#B8CBEA",
+      fill = "#B8CBEA",
+      shape = 16,
+      alpha = 0.95,
+      show.legend = FALSE
+    ) +
+    ggplot2::geom_point(
+      data = vertices_df %>% dplyr::filter(tipo == "macrobloco"),
+      ggplot2::aes(x = x, y = y, size = size_plot, fill = name),
+      shape = 21,
+      color = "white",
+      stroke = 1.2,
+      show.legend = FALSE
+    ) +
+    ggplot2::scale_fill_manual(values = cores_macro) +
+    ggplot2::scale_size_identity() +
+    ggplot2::geom_text(
+      data = vertices_df %>% dplyr::filter(tipo == "pais"),
+      ggplot2::aes(x = x - 0.02, y = y, label = name),
+      hjust = 1,
+      size = 4.5
+    ) +
+    ggplot2::geom_text(
+      data = vertices_df %>% dplyr::filter(tipo == "macrobloco"),
+      ggplot2::aes(x = x + 0.03, y = y, label = label_plot),
+      hjust = 0,
+      lineheight = 0.95,
+      size = 4.4
+    ) +
+    ggplot2::labs(
+      title = paste0("Rede de fornecimento da Ucrânia — ", ano),
+      subtitle = paste0(
+        "Top ", top_n_paises,
+        " fornecedores | Total US$ ", sprintf("%.2f", total_ano_bi),
+        " bi | HHI ", sprintf("%.3f", hhi_ano),
+        " | Fornecedores ativos ", n_fornecedores_ativos
+      )
+    ) +
+    ggplot2::coord_cartesian(xlim = c(-0.12, 1.38), clip = "off") +
+    ggplot2::theme_void() +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(size = 22, face = "bold", hjust = 0.5),
+      plot.subtitle = ggplot2::element_text(size = 16, hjust = 0.5),
+      plot.background = ggplot2::element_rect(fill = "white", color = NA),
+      panel.background = ggplot2::element_rect(fill = "white", color = NA),
+      plot.margin = ggplot2::margin(t = 20, r = 120, b = 20, l = 40)
+    )
+  
+  # -----------------------------
+  # 8) Exportação
+  # -----------------------------
+  ggplot2::ggsave(
+    filename = paste0("04_resultados_graficos/rede_bimodal_", ano, "_artigo.png"),
+    plot = p,
+    width = 16,
+    height = 9,
+    dpi = 300,
+    bg = "white"
+  )
+  
+  ggplot2::ggsave(
+    filename = paste0("04_resultados_graficos/rede_bimodal_", ano, "_artigo.pdf"),
+    plot = p,
+    width = 16,
+    height = 9,
+    dpi = 300,
+    bg = "white"
+  )
+  
+  return(p)
+}
+
+
+
+# ------------------------------------------------------------
+# EXECUÇÃO
+# ------------------------------------------------------------
+
+plots_redes_artigo <- purrr::map(
+  anos,
+  ~plotar_rede_bimodal_artigo(
+    ano = .x,
+    dados_arestas = arestas_bloco,
+    dados_limpos = dados_limpos,
+    hhi_fornecedores_ano = hhi_fornecedores_ano,
+    top_n_paises = 15
+  )
+)
+
+# ------------------------------------------------------------
+# 24) EXCEL CONSOLIDADO
+# ------------------------------------------------------------
+lista_excel <- list(
+  tabela_sintese_ano           = tabela_sintese,
+  valor_macrobloco_ano         = valor_macrobloco_ano,
+  participacao_macrobloco_ano  = participacao_macrobloco_ano,
+  fornecedores_ano             = fornecedores_ano,
+  fornecedores_bloco_ano       = fornecedores_bloco_ano,
+  hhi_fornecedores_ano         = hhi_fornecedores_ano,
+  hhi_fornecedores_bloco_ano   = hhi_fornecedores_bloco_ano,
+  hhi_macroblocos_ano          = hhi_macroblocos_ano,
+  redundancia_bloco_ano        = redundancia_bloco_ano,
+  redundancia_media_ano        = redundancia_media_ano,
+  top5_share_ano               = top5_share_ano,
+  top5_share_bloco_ano         = top5_share_bloco_ano,
+  composicao_intra_bloco       = intra_bloco
+)
+
+writexl::write_xlsx(lista_excel, "03_resultados_tabelas/resultados_principais.xlsx")
+
+# ------------------------------------------------------------
+# 25) CHECAGENS FINAIS
+# ------------------------------------------------------------
+mensagem("Script concluído com sucesso.")
+mensagem("Arquivo principal de síntese: 03_resultados_tabelas/tabela_sintese_ano.csv")
+mensagem("Workbook Excel: 03_resultados_tabelas/resultados_principais.xlsx")
+mensagem("Gráficos: pasta 04_resultados_graficos/")
+mensagem("Redes: pasta 05_redes/")
+
+if (!2025 %in% anos_disponiveis) {
+  mensagem("Atenção: 2025 não possui observações válidas na base final e ficou fora das análises.")
+}
+
