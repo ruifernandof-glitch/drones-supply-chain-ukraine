@@ -44,7 +44,7 @@ cat("Versão do comtradr:", as.character(packageVersion("comtradr")), "\n")
 # Como você pediu, a chave já está embutida no código.
 # Se futuramente for compartilhar o script publicamente,
 # o ideal é migrar para variável de ambiente.
-comtradr::set_primary_comtrade_key("f59852a6e8b1456dac0257dc0d6f37a6")
+comtradr::set_primary_comtrade_key("KEY-COMTRADE")
 
 # ------------------------------------------------------------
 # 3) DIRETÓRIOS DE SAÍDA
